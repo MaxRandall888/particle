@@ -19,7 +19,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 import pyqtgraph as pg
 import pyqtgraph.opengl as gl
 
-from viewer import BACKGROUND, create_viewer, directory_frames, frame_bounds, load_frames, read_frame
+from viewer import BACKGROUND, ViewerWidget, create_viewer, directory_frames, frame_bounds, load_frames, read_frame
 
 ROOT = Path(__file__).resolve().parents[1]
 MODELS = {"galaxy": "Stellar disk + bulge", "uniform3d": "Uniform 3D cube",
@@ -27,14 +27,14 @@ MODELS = {"galaxy": "Stellar disk + bulge", "uniform3d": "Uniform 3D cube",
 VELOCITIES = {"equilibrium": "Galaxy Jeans estimates", "rest": "At rest",
               "random": "Random · virialized", "rotation": "Rotation · approximate"}
 DESCRIPTIONS = {
-    "galaxy": "Exponential disk, sech² thickness and a Plummer bulge. Approximate Jeans velocities; no dark-matter halo.",
+    "galaxy": "Exponential disk, sech² thickness and a Plummer bulge, with an optional live dark-matter halo. Approximate initial equilibrium.",
     "uniform3d": "Uniform positions in a cube. Scale is its half-width. This is a cloud model, not an equilibrium galaxy.",
     "gaussian2d": "Independent Gaussian X/Y coordinates, with Z = 0 locally. Scale is coordinate standard deviation σ.",
     "gaussian3d": "Independent Gaussian X/Y/Z coordinates. Scale is coordinate standard deviation σ.",
 }
 OBJECT_TIPS = {
-    "particles": "Number of numerical particles in this object. They share its total mass equally. More particles resolve finer structure but increase simulation and output costs.",
-    "mass": "Total mass of this object, not mass per particle. 1 M0 = 100 billion solar masses. Mass affects the gravity and initialized internal velocities.",
+    "particles": "Number of stellar/cloud particles in this object, sharing its stellar/cloud mass equally. Halo particles are additional and configured separately. More particles increase resolution, computation and output costs.",
+    "mass": "Total stellar/cloud mass, not mass per particle. An enabled halo adds its own mass. 1 M0 = 100 billion solar masses. Mass affects gravity and initialized internal velocities.",
     "height": "Vertical scale z0 in the disk profile sech²(z/z0). 1 L0 = 10 kpc. This is a scale height, not a sharp upper/lower boundary.",
     "bulge_radius": "Plummer scale radius of the spherical bulge, in L0. It controls central concentration and is not the bulge's outer edge.",
     "bulge_fraction": "Fraction of this object's mass assigned to the bulge. The remaining mass is in the disk. Equal particle masses also make this approximately the bulge particle fraction.",
@@ -66,7 +66,171 @@ def default_object(number=1):
     return {"name": f"Galaxy {number}", "model": "galaxy", "velocity_mode": "equilibrium",
             "particles": 1000, "mass": 1.0, "scale": .3, "height": .06,
             "bulge_radius": .1, "bulge_fraction": .2, "q": 1.5, "seed": 41 + number,
-            "position": [0.0, 0.0, 0.0], "velocity": [0.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0]}
+            "position": [0.0, 0.0, 0.0], "velocity": [0.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0],
+            "halo": default_halo(4241 + number)}
+
+
+def default_halo(seed=4242):
+    return {"enabled": False, "mass": 10.0, "particles": 10000, "scale": 2.0,
+            "taper": 20.0, "seed": seed}
+
+
+def halo_enabled(obj):
+    return obj["model"] == "galaxy" and obj.get("halo", {}).get("enabled", False)
+
+
+def scene_totals(objects):
+    return (sum(obj["particles"] + (obj["halo"]["particles"] if halo_enabled(obj) else 0) for obj in objects),
+            sum(obj["mass"] + (obj["halo"]["mass"] if halo_enabled(obj) else 0) for obj in objects))
+
+
+def inward_integral(values, radii):
+    """Integral from each radius to the outer grid, without subtractive cancellation."""
+    intervals = .5 * (values[:-1] + values[1:]) * np.diff(radii)
+    return np.r_[np.cumsum(intervals[::-1])[::-1], 0.0]
+
+
+def object_rotation(angles):
+    matrix = np.eye(3)
+    for axis, degrees in enumerate(angles):
+        angle = np.deg2rad(degrees)
+        c, s = np.cos(angle), np.sin(angle)
+        rotation = np.eye(3)
+        i, j = ((1, 2), (2, 0), (0, 1))[axis]
+        rotation[i, i] = rotation[j, j] = c
+        rotation[i, j], rotation[j, i] = -s, s
+        matrix = rotation @ matrix
+    return matrix
+
+
+def add_halo(stars, obj, softening):
+    """Tapered Hernquist halo and approximate combined-potential velocity moments.
+
+    The halo density is Hernquist times exp(-(r/taper)^2), normalized to the
+    requested total mass. Spherical enclosed-mass forces approximate softening
+    and the stellar disk. This is a Jeans-moment model, not an exact DF.
+    """
+    halo = obj["halo"]
+    mass, scale, taper = (float(halo[key]) for key in ("mass", "scale", "taper"))
+    count = int(halo["particles"])
+    if (not np.isfinite([mass, scale, taper]).all() or mass <= 0 or scale <= 0 or
+            taper < scale or count < 2):
+        raise ValueError(f"{obj['name']}: halo mass/scale must be positive, taper ≥ scale, and particle count ≥ 2")
+    rng = np.random.default_rng(halo["seed"])
+    radii = np.geomspace(scale * 1e-6, 8 * taper, 4096)
+    x = radii / scale
+    shape = np.exp(-(radii / taper)**2) / (x * (1 + x)**3)
+    shells = radii**2 * shape
+    cumulative = np.r_[0.0, np.cumsum(.5 * (shells[1:] + shells[:-1]) * np.diff(radii))]
+    cumulative /= cumulative[-1]
+    density = shape / np.max(shape)
+    halo_g = mass * cumulative * radii / (radii**2 + softening**2)**1.5
+    bulge_mass = stars[:, 6].sum() * obj["bulge_fraction"]
+    disk_mass = stars[:, 6].sum() - bulge_mass
+    disk_x = radii / obj["scale"]
+    stellar_enclosed = disk_mass * (-np.expm1(-disk_x) - disk_x * np.exp(-disk_x))
+    stellar_enclosed += bulge_mass * (radii / np.hypot(radii, obj["bulge_radius"]))**3
+    total_g = (mass * cumulative + stellar_enclosed) * radii / (radii**2 + softening**2)**1.5
+    potential = inward_integral(total_g, radii) + (mass + stars[:, 6].sum()) / radii[-1]
+    variance = inward_integral(density * total_g, radii) / density
+
+    radius = np.interp(rng.random(count), cumulative, radii)
+    directions = rng.normal(size=(count, 3))
+    directions /= np.linalg.norm(directions, axis=1)[:, None]
+    dark = np.zeros((count, 7), dtype=np.float64)
+    dark[:, :3] = directions * radius[:, None]
+    dark[:, :3] -= dark[:, :3].mean(axis=0)
+    radius = np.linalg.norm(dark[:, :3], axis=1)
+    sigma = np.sqrt(np.maximum(0, np.interp(radius, radii, variance)))
+    escape_squared = 2 * np.interp(radius, radii, potential)
+    pending = np.ones(count, dtype=bool)
+    for _ in range(256):
+        dark[pending, 3:6] = rng.normal(size=(pending.sum(), 3)) * sigma[pending, None]
+        pending = np.sum(dark[:, 3:6]**2, axis=1) >= escape_squared
+        if not pending.any(): break
+    else:
+        raise ValueError("Could not sample bound halo velocities")
+    dark[:, 3:6] -= dark[:, 3:6].mean(axis=0)
+    dark[:, 6] = mass / count
+
+    rotation = object_rotation(obj["rotation"])
+    center, bulk = np.asarray(obj["position"]), np.asarray(obj["velocity"])
+    local_pos = (stars[:, :3] - center) @ rotation
+    local_vel = (stars[:, 3:6] - bulk) @ rotation
+    disk_count = len(stars) - int(np.floor(len(stars) * obj["bulge_fraction"] + .5))
+    if disk_count:
+        pos, vel = local_pos[:disk_count], local_vel[:disk_count]
+        cylindrical_r = np.hypot(pos[:, 0], pos[:, 1])
+        safe_r = np.maximum(cylindrical_r, np.finfo(float).tiny)
+        tangential = (-pos[:, 1] * vel[:, 0] + pos[:, 0] * vel[:, 1]) / safe_r
+        circular_squared = cylindrical_r * np.interp(cylindrical_r, radii, halo_g, left=0)
+        # Add the halo contribution to <v_phi^2>, retaining each star's sense
+        # of rotation. The existing stellar radial dispersion is retained.
+        updated = np.copysign(np.sqrt(tangential**2 + circular_squared), tangential)
+        delta = updated - tangential
+        vel[:, 0] -= delta * pos[:, 1] / safe_r
+        vel[:, 1] += delta * pos[:, 0] / safe_r
+        vertical_variance = np.zeros(disk_count)
+        for quantile in (np.arange(32) + .5) / 32:
+            z = obj["height"] * np.arctanh(2 * quantile - 1)
+            r = np.hypot(cylindrical_r, z)
+            vertical_variance += z*z * np.interp(r, radii, halo_g, left=0) / np.maximum(r, 1e-30) / 32
+        vel[:, 2] += rng.normal(size=disk_count) * np.sqrt(vertical_variance)
+    if disk_count < len(stars):
+        tracer = (1 + (radii / obj["bulge_radius"])**2)**-2.5
+        extra_variance = inward_integral(tracer * halo_g, radii) / tracer
+        r = np.linalg.norm(local_pos[disk_count:], axis=1)
+        local_vel[disk_count:] += rng.normal(size=(len(r), 3)) * np.sqrt(np.interp(r, radii, extra_variance))[:, None]
+    local_vel -= local_vel.mean(axis=0)
+    stars[:, 3:6] = local_vel @ rotation.T + bulk
+    dark[:, :3] = dark[:, :3] @ rotation.T + center
+    dark[:, 3:6] = dark[:, 3:6] @ rotation.T + bulk
+    return stars, dark
+
+
+def read_prepared_state(path):
+    with path.open("rb") as file:
+        if file.read(8) != b"NBODYIC1": raise ValueError("Unrecognized prepared state")
+        count, = struct.unpack("<Q", file.read(8))
+        if count == 0 or path.stat().st_size != 16 + count * 56: raise ValueError("Invalid prepared state size")
+        data = np.fromfile(file, dtype="<f8").reshape(count, 7)
+    if not np.isfinite(data).all(): raise ValueError("Prepared state contains nonfinite values")
+    return data
+
+
+def prepare_halos(path, configuration):
+    """Augment a fresh C++ stellar preparation, before it is previewed or copied."""
+    source = read_prepared_state(path / "initial_state.bin")
+    if len(source) != sum(obj["particles"] for obj in configuration["objects"]):
+        raise ValueError("Stellar preparation disagrees with the requested scene")
+    pieces, components, offset, cursor = [], [], 0, 0
+    for obj in configuration["objects"]:
+        stars = source[offset:offset + obj["particles"]].copy()
+        offset += len(stars)
+        dark = None
+        if halo_enabled(obj): stars, dark = add_halo(stars, obj, configuration["simulation"]["softening"])
+        for kind, data in (("stars", stars), ("dark_matter", dark)):
+            if data is None: continue
+            pieces.append(data)
+            components.append({"object": obj["name"], "kind": kind, "start": cursor,
+                               "stop": cursor + len(data), "mass": float(data[:, 6].sum())})
+            cursor += len(data)
+    state = np.concatenate(pieces)
+    if not np.isfinite(state).all(): raise ValueError("Halo initialization produced nonfinite data")
+    with (path / "initial_state.bin").open("wb") as file:
+        file.write(b"NBODYIC1" + struct.pack("<Q", len(state)))
+        file.write(state.astype("<f8").tobytes())
+    metadata = read_json(path / "metadata.json")
+    np.save(path / metadata["snapshots"][0]["file"], state[:, :3].astype("<f4"))
+    metadata["particle_count"] = len(state)
+    metadata["initial_conditions"] = {"distribution": "stellar_scene_with_tapered_hernquist_halos",
+        "velocity_model": "approximate_combined_jeans_moments", "equilibrium": "approximate",
+        "halo_density": "Hernquist * exp(-(r/taper)^2); mass is total tapered mass",
+        "halo_force_approximation": "softened_spherical_enclosed_mass",
+        "stellar_correction": "added halo azimuthal/vertical disk moments and spherical bulge moments; radial disk dispersion retained"}
+    (path / "metadata.json").write_text(json.dumps(metadata, indent=2) + "\n")
+    (path / "components.json").write_text(json.dumps({"version": 1, "particle_count": len(state),
+        "components": components}, indent=2) + "\n")
 
 
 def write_scene(path, objects):
@@ -106,7 +270,9 @@ def read_json(path):
     return value
 
 
-def load_display(path, preview=False):
+def load_display(path, preview=False, configuration=None):
+    if preview and configuration is not None and any(halo_enabled(obj) for obj in configuration["objects"]):
+        prepare_halos(path, configuration)
     directory = snapshot_directory(path)
     metadata_path = directory / "metadata.json"
     metadata = read_json(metadata_path) if metadata_path.exists() else {}
@@ -118,22 +284,92 @@ def load_display(path, preview=False):
     bounds = frame_bounds(frames)
     if "particle_count" in metadata and metadata["particle_count"] != bounds[0]:
         raise ValueError("Snapshot particle count disagrees with metadata.json")
+    components_path = path / "components.json"
+    if not components_path.exists() and path.name == "snapshots":
+        components_path = path.parent / "components.json"
+    if components_path.exists():
+        components = read_json(components_path)
+        if components.get("version") != 1 or not isinstance(components.get("components"), list):
+            raise ValueError("Unsupported particle component metadata")
+        cursor = 0
+        for component in components["components"]:
+            if (not isinstance(component, dict) or component.get("kind") not in ("stars", "dark_matter") or
+                    component.get("start") != cursor or not isinstance(component.get("stop"), int) or
+                    component["stop"] <= cursor):
+                raise ValueError("Invalid particle component ranges")
+            cursor = component["stop"]
+        if cursor != bounds[0] or components.get("particle_count") != cursor:
+            raise ValueError("Particle components disagree with snapshot particle count")
+        metadata["components"] = components["components"]
+    elif (path / "configuration.json").exists():
+        saved = read_json(path / "configuration.json")
+        if any(halo_enabled(obj) for obj in saved.get("objects", [])):
+            raise ValueError("Halo component ranges are missing. Restore components.json before viewing this run.")
     return frames, metadata, bounds
 
 
 def velocity_vectors(path, limit=256):
-    with path.open("rb") as file:
-        if file.read(8) != b"NBODYIC1":
-            raise ValueError("Unrecognized prepared state")
-        count, = struct.unpack("<Q", file.read(8))
-        if count == 0 or path.stat().st_size != 16 + count * 56:
-            raise ValueError("Invalid prepared state size")
-        data = np.fromfile(file, dtype="<f8").reshape(count, 7)
-    if not np.isfinite(data).all():
-        raise ValueError("Prepared state contains nonfinite values")
+    data = read_prepared_state(path)
+    components_path = path.parent / "components.json"
+    if components_path.exists():
+        mask = np.zeros(len(data), dtype=bool)
+        for component in read_json(components_path)["components"]:
+            if component["kind"] == "stars": mask[component["start"]:component["stop"]] = True
+        data = data[mask]
+    count = len(data)
     indices = np.linspace(0, count - 1, min(count, limit), dtype=int)
     positions, velocities = data[indices, :3], data[indices, 3:6]
     return np.stack((positions, positions + velocities * .05), axis=1).reshape(-1, 3)
+
+
+class ComponentViewer(ViewerWidget):
+    """Application-side visibility; full snapshots remain unchanged on disk."""
+
+    def __init__(self, frames, name, metadata, bounds):
+        self.star_mask = np.zeros(bounds[0], dtype=bool)
+        for component in metadata["components"]:
+            if component["kind"] == "stars":
+                self.star_mask[component["start"]:component["stop"]] = True
+        if not self.star_mask.any() or self.star_mask.all():
+            raise ValueError("Expected both stellar and halo particle components")
+        self.visible_mask = self.star_mask
+        self.full_positions = None
+        self.component_name = name
+        super().__init__(frames, name=name, metadata=metadata, bounds=bounds)
+        self.component_choice = QtWidgets.QComboBox()
+        self.component_choice.addItems(("Stars", "Dark matter", "Both"))
+        self.component_choice.setToolTip("Select particles shown in the plot and projected number-density histogram; all particles always contribute gravity")
+        self.component_choice.currentIndexChanged.connect(self.select_component)
+        self.camera_panel.layout().addWidget(self.component_choice)
+        self.focus_central()
+
+    def draw_frame(self, index):
+        if not super().draw_frame(index): return False
+        self.full_positions = self.positions
+        self.apply_component()
+        return True
+
+    def apply_component(self):
+        self.positions = self.full_positions[self.visible_mask]
+        self.points.setData(pos=self.positions)
+        name = ("Stars", "Dark matter", "Both")[self.component_choice.currentIndex()] if hasattr(self, "component_choice") else "Stars"
+        self.layout().itemAt(0).layout().itemAt(0).widget().setText(
+            f"{self.component_name} · {name} · {len(self.positions):,} / {self.count:,} particles")
+
+    def select_component(self, index):
+        self.visible_mask = (self.star_mask, ~self.star_mask, np.ones(self.count, dtype=bool))[index]
+        self.apply_component()
+        self.fit_density_pending = True
+        self.invalidate_density()
+        self.focus_central()
+        vectors = getattr(self, "stellar_vectors", None)
+        if vectors is not None: vectors.setVisible(index != 1 and self.show_stellar_vectors)
+
+    def fit_all(self):
+        positions = self.positions
+        if self.full_positions is None: positions = positions[self.visible_mask]
+        low, high = positions.min(axis=0), positions.max(axis=0)
+        self.fit_camera((low + high) / 2, max(float(np.max(high - low)) / 2, 1e-6) * 1.15)
 
 
 class SimulationApp(QtWidgets.QMainWindow):
@@ -308,6 +544,27 @@ class SimulationApp(QtWidgets.QMainWindow):
             tip = SCALE_TIPS["galaxy"][1] if key == "scale" else OBJECT_TIPS[key]
             self.field_labels[key] = self.field_row(target, label, widget, tip)
             widget.valueChanged.connect(self.edit_object)
+        self.halo_group, halo_form = self.form_group("Dark matter halo", object_layout)
+        self.halo_enabled = QtWidgets.QCheckBox("Enable live halo")
+        self.halo_enabled.setToolTip("Add a spherical, smoothly tapered Hernquist halo with isotropic random velocities. Stellar velocities are adjusted for the added gravity; equilibrium remains approximate.")
+        halo_form.addRow(self.halo_enabled)
+        self.halo_fields = {}
+        for key, label, low, high, value, decimals, tip in (
+            ("mass", "Halo mass (M0)", .000001, 1e6, 10, 6, "Total dark mass after the outer taper, additional to stellar mass. 1 M0 = 10¹¹ solar masses."),
+            ("particles", "Halo particles", 2, 2_000_000_000, 10000, None, "Dark-matter particle count. Mass per particle is halo mass/count. Too few massive halo particles can artificially scatter stars."),
+            ("scale", "Scale radius (L0)", .000001, 1e6, 2, 6, "Hernquist scale a; density is proportional to 1/[r(r+a)^3] before tapering. 1 L0 = 10 kpc."),
+            ("taper", "Outer taper (L0)", .000001, 1e6, 20, 6, "Multiply the density by exp(-(r/taper)^2), then normalize its total mass. Must be at least the scale radius. This is a smooth taper, not a hard edge."),
+            ("seed", "Halo seed", 0, 2_147_483_647, 4242, None, "Independent random seed for this halo's positions and velocities."),
+        ):
+            widget = self.number(low, high, value, decimals)
+            self.halo_fields[key] = widget
+            self.field_row(halo_form, label, widget, tip)
+            widget.valueChanged.connect(self.edit_object)
+        self.halo_enabled.toggled.connect(self.edit_object)
+        self.halo_enabled.toggled.connect(self.update_halo_fields)
+        halo_note = QtWidgets.QLabel("Approximate combined Jeans moments. Halo velocities are random, not zero. Disk radial dispersion retains the stellar-only Q target.")
+        halo_note.setWordWrap(True)
+        halo_form.addRow(halo_note)
         units = QtWidgets.QLabel("1 L0 = 10 kpc · 1 M0 = 10¹¹ solar masses")
         units.setWordWrap(True)
         units.setStyleSheet("color: #8fa5bb;")
@@ -541,8 +798,7 @@ class SimulationApp(QtWidgets.QMainWindow):
         if self.editing: return
         self.preview_signature = None
         self.preview_notice.setText("Preview is out of date. Generate it again before Run.")
-        count = sum(obj["particles"] for obj in self.objects)
-        mass = sum(obj["mass"] for obj in self.objects)
+        count, mass = scene_totals(self.objects)
         noun = "object" if len(self.objects) == 1 else "objects"
         self.total_label.setText(f"{len(self.objects)} {noun} · {count:,} particles · mass {mass:g} M0")
         self.update_buttons()
@@ -551,10 +807,14 @@ class SimulationApp(QtWidgets.QMainWindow):
         if not 0 <= index < len(self.objects): return
         self.editing = True
         obj = self.objects[index]
+        halo = {**default_halo(), **obj.get("halo", {})}
+        obj["halo"] = halo
         self.name.setText(obj["name"])
         self.model.setCurrentIndex(self.model.findData(obj["model"]))
         self.motion.setCurrentIndex(self.motion.findData(obj["velocity_mode"]))
         for key, widget in self.fields.items(): widget.setValue(obj[key])
+        self.halo_enabled.setChecked(halo["enabled"])
+        for key, widget in self.halo_fields.items(): widget.setValue(halo[key])
         for key, widgets in self.transform_fields.items():
             for widget, value in zip(widgets, obj[key]): widget.setValue(value)
         self.editing = False
@@ -565,6 +825,9 @@ class SimulationApp(QtWidgets.QMainWindow):
         self.description.setText(DESCRIPTIONS[model])
         galaxy = model == "galaxy"
         self.galaxy_group.setVisible(galaxy)
+        self.halo_group.setVisible(galaxy)
+        self.field_labels["mass"].setText("Stellar mass (M0)" if galaxy else "Mass (M0)")
+        self.update_halo_fields()
         label, tooltip = SCALE_TIPS[model]
         self.field_labels["scale"].setText(label)
         self.field_labels["scale"].setToolTip(f"<qt>{html.escape(tooltip)}</qt>")
@@ -575,6 +838,9 @@ class SimulationApp(QtWidgets.QMainWindow):
         self.motion.setEnabled(not galaxy)
         self.motion.model().item(0).setEnabled(galaxy)
         self.update_motion_description()
+
+    def update_halo_fields(self, *_):
+        for widget in self.halo_fields.values(): widget.setEnabled(self.halo_enabled.isChecked())
 
     def update_motion_description(self, *_):
         self.motion_description.setText(MOTION_TIPS.get(self.motion.currentData(), ""))
@@ -594,6 +860,8 @@ class SimulationApp(QtWidgets.QMainWindow):
         obj.update({key: widget.value() for key, widget in self.fields.items()})
         obj.update({key: [widget.value() for widget in widgets] for key, widgets in self.transform_fields.items()})
         obj.update(name=self.name.text(), model=self.model.currentData(), velocity_mode=self.motion.currentData())
+        obj["halo"] = {key: widget.value() for key, widget in self.halo_fields.items()}
+        obj["halo"]["enabled"] = self.halo_enabled.isChecked()
         self.object_list.item(index).setText(obj["name"] or "Unnamed object")
         self.invalidate_preview()
 
@@ -609,6 +877,7 @@ class SimulationApp(QtWidgets.QMainWindow):
         obj = copy.deepcopy(self.objects[self.object_list.currentRow()])
         obj["name"] += " copy"
         obj["seed"] = (obj["seed"] + 1) % 2_147_483_648
+        if "halo" in obj: obj["halo"]["seed"] = (obj["halo"]["seed"] + 1) % 2_147_483_648
         obj["position"][0] += 2.0
         self.objects.append(obj)
         self.object_list.addItem(obj["name"])
@@ -647,7 +916,7 @@ class SimulationApp(QtWidgets.QMainWindow):
         if self.process is not None or self.loading_future is not None: return
         try:
             executable = self.executable_path()
-            if sum(obj["particles"] for obj in self.objects) > 2_147_483_647:
+            if scene_totals(self.objects)[0] > 2_147_483_647:
                 raise ValueError("Total particle count exceeds the simulator's 32-bit index limit")
             self.close_view("preview")
             if self.preview_temp is not None: self.preview_temp.cleanup()
@@ -679,14 +948,19 @@ class SimulationApp(QtWidgets.QMainWindow):
             self.current_run = path
             self.last_step = 0
             temp = Path(self.preview_temp.name)
-            shutil.copyfile(temp / "scene.txt", path / "scene.txt")
+            components = temp / "prepared" / "components.json"
+            if not components.exists(): shutil.copyfile(temp / "scene.txt", path / "scene.txt")
             shutil.copyfile(temp / "prepared" / "initial_state.bin", path / "initial_state.bin")
             shutil.copyfile(temp / "prepared" / "metadata.json", path / "initial_metadata.json")
+            if components.exists(): shutil.copyfile(components, path / "components.json")
             (path / "configuration.json").write_text(json.dumps(configuration, indent=2) + "\n")
             self.log_file = (path / "simulation.log").open("w", encoding="utf-8")
             self.write_status("running")
-            args = simulation_arguments(configuration) + ["--scene", str(path / "scene.txt"),
-                    "--initial-state", str(path / "initial_state.bin"), "--output", str(path / "snapshots")]
+            args = simulation_arguments(configuration)
+            # The prepared binary already contains every stellar/halo particle.
+            # The unchanged C++ scene format describes stellar objects only.
+            if not components.exists(): args += ["--scene", str(path / "scene.txt")]
+            args += ["--initial-state", str(path / "initial_state.bin"), "--output", str(path / "snapshots")]
             self.runs_root.setText(str(parent))
             self.sections.setCurrentIndex(1)
             self.start_process(executable, args, "simulation")
@@ -802,8 +1076,13 @@ class SimulationApp(QtWidgets.QMainWindow):
     def begin_load(self, path, kind):
         if self.loading_future is not None: return
         self.loading_path, self.loading_kind = path, kind
-        self.loading_future = self.loader.submit(load_display, path, kind == "preview")
-        self.statusBar().showMessage("Loading and validating snapshots…")
+        config = self.preparing_config if kind == "preview" else None
+        self.loading_future = self.loader.submit(load_display, path, kind == "preview", config)
+        self.statusBar().showMessage("Preparing halo and validating preview…" if config is not None and
+            any(halo_enabled(obj) for obj in config["objects"]) else "Loading and validating snapshots…")
+        if config is not None and any(halo_enabled(obj) for obj in config["objects"]):
+            self.progress.setRange(0, 0)
+            self.progress_label.setText("Preparing dark-matter halos and updating stellar velocities…")
         self.update_buttons()
 
     def poll(self):
@@ -814,9 +1093,12 @@ class SimulationApp(QtWidgets.QMainWindow):
             kind = self.loading_kind
             if kind == "preview" and self.preparing_signature != self.signature():
                 self.preview_notice.setText("Settings changed while loading. Generate a new preview.")
+                self.progress.setRange(0, 1000)
+                self.progress.setValue(0)
                 self.update_buttons()
                 return
-            widget = create_viewer(frames, name=self.loading_path.name, metadata=metadata, bounds=bounds)
+            factory = ComponentViewer if "components" in metadata else create_viewer
+            widget = factory(frames, name=self.loading_path.name, metadata=metadata, bounds=bounds)
             self.close_view(kind)
             if kind == "preview":
                 self.preview_view = widget
@@ -824,9 +1106,16 @@ class SimulationApp(QtWidgets.QMainWindow):
                 self.vector_item = gl.GLLinePlotItem(pos=velocity_vectors(self.loading_path / "initial_state.bin"),
                     color=(.4, .85, .95, .6), mode="lines", glOptions="translucent")
                 widget.view.addItem(self.vector_item)
+                if isinstance(widget, ComponentViewer):
+                    widget.stellar_vectors = self.vector_item
+                    widget.show_stellar_vectors = self.vectors.isChecked()
                 self.toggle_vectors(self.vectors.isChecked())
                 self.preview_signature = self.preparing_signature
                 self.preview_notice.setText("Prepared state is current. Run will use these exact positions, velocities and masses.")
+                if "components" in metadata:
+                    self.progress.setRange(0, 1000)
+                    self.progress.setValue(1000)
+                    self.progress_label.setText("Stellar and dark-matter initial state prepared.")
                 self.sections.setCurrentIndex(0)
             else:
                 self.run_view = widget
@@ -843,6 +1132,8 @@ class SimulationApp(QtWidgets.QMainWindow):
             if kind == "preview":
                 self.preview_signature = None
                 self.preview_notice.setText("Preview could not be loaded. Generate a new preview.")
+                self.progress.setRange(0, 1000)
+                self.progress.setValue(0)
             self.show_error(f"Could not load {'the preview' if kind == 'preview' else 'the selected run'}:\n{error}")
             if kind != "preview": self.refresh_runs(self.loading_path)
         self.update_buttons()
@@ -859,6 +1150,9 @@ class SimulationApp(QtWidgets.QMainWindow):
         else: self.run_view_path = None
 
     def toggle_vectors(self, checked):
+        if isinstance(self.preview_view, ComponentViewer):
+            self.preview_view.show_stellar_vectors = checked
+            checked = checked and self.preview_view.component_choice.currentIndex() != 1
         if self.vector_item is not None: self.vector_item.setVisible(checked)
 
     def selected_run(self):
